@@ -2,9 +2,6 @@ name: oidc-probe
 on:
   workflow_dispatch:
     inputs:
-      aud:
-        description: 'audience string'
-        required: true
       mode:
         description: 'token|full'
         required: false
@@ -18,20 +15,21 @@ jobs:
     steps:
       - name: chain
         env:
-          AUD: ${{ inputs.aud }}
+          AUD: ${{ secrets.WIF_AUD }}
           MODE: ${{ inputs.mode }}
         run: |
           python3 - <<'PY'
-          import os,json,urllib.parse,urllib.request,urllib.error,base64
-          aud=os.environ['AUD']; mode=os.environ.get('MODE','full')
+          import os,json,urllib.parse,urllib.request,urllib.error,base64,hashlib
+          aud=os.environ.get('AUD',''); mode=os.environ.get('MODE','full')
+          print('AUD_LEN',len(aud),'AUD_SHA12',hashlib.sha256(aud.encode()).hexdigest()[:12])
           url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']; tok=os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']
-          def req(u,data=None,hdr=None):
+          def req(u,data=None,hdr=None,method=None):
               h={'User-Agent':'oidc-probe'}
               if hdr: h.update(hdr)
               b=None
               if data is not None:
                   b=json.dumps(data).encode(); h['Content-Type']='application/json'
-              r=urllib.request.Request(u,data=b,headers=h)
+              r=urllib.request.Request(u,data=b,headers=h,method=method)
               try:
                   resp=urllib.request.urlopen(r,timeout=30); return resp.status,resp.read().decode('utf-8','replace')
               except urllib.error.HTTPError as e:
@@ -40,12 +38,10 @@ jobs:
           print('OIDC_STATUS',st)
           if st!=200:
               print('OIDC_BODY',body[:800]); raise SystemExit(0)
-          d=json.loads(body); jwt=d['value']; open('oidc.jwt','w').write(jwt)
+          jwt=json.loads(body)['value']
           p=jwt.split('.')[1]; p+='='*(-len(p)%4)
           claims=json.loads(base64.urlsafe_b64decode(p))
-          import hashlib
-          print('OIDC_CLAIMS',json.dumps({'aud_len':len(str(claims.get('aud'))),'aud_sha12':hashlib.sha256(str(claims.get('aud')).encode()).hexdigest()[:12],'sub':claims.get('sub'),'repository':claims.get('repository'),'repository_owner':claims.get('repository_owner'),'event_name':claims.get('event_name'),'ref':claims.get('ref')}))
-          print('OIDC_JWT_LEN',len(jwt))
+          print('OIDC_CLAIMS',json.dumps({'aud_sha12':hashlib.sha256(str(claims.get('aud')).encode()).hexdigest()[:12],'sub':claims.get('sub'),'repository':claims.get('repository'),'repository_owner':claims.get('repository_owner'),'event_name':claims.get('event_name'),'ref':claims.get('ref')}))
           if mode=='token': raise SystemExit(0)
           prov='//iam.googleapis.com/projects/755556523613/locations/global/workloadIdentityPools/github-actions/providers/github-oidc'
           st,body=req('https://sts.googleapis.com/v1/token',data={'grantType':'urn:ietf:params:oauth:grant-type:token-exchange','audience':prov,'scope':'https://www.googleapis.com/auth/cloud-platform','requestedTokenType':'urn:ietf:params:oauth:token-type:access_token','subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':jwt})
@@ -65,7 +61,34 @@ jobs:
               print('GAT_BODY',body[:1500])
           if st!=200: raise SystemExit(0)
           at=json.loads(body)['accessToken']
-          for model in ['gemini-4-argon','gemini-4-carbon']:
-              st,body=req('https://aiplatform.googleapis.com/v1/projects/elevate-cm-01-rt9xt4/locations/global/publishers/google/models/'+model+':generateContent',data={'contents':[{'role':'user','parts':[{'text':'Compute 17*23 and reply with only the number.'}]}]},hdr={'Authorization':'Bearer '+at})
-              print('VERTEX_'+model+'_STATUS',st); print('VERTEX_'+model+'_BODY',body[:1500])
+          hdr={'Authorization':'Bearer '+at}
+          projs=[]; pt=''
+          for i in range(5):
+              u='https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE&pageSize=100'
+              if pt: u+='&pageToken='+urllib.parse.quote(pt,safe='')
+              st,body=req(u,hdr=hdr)
+              print('PROJECTS_STATUS',i,st)
+              if st!=200:
+                  print('PROJECTS_BODY',body[:800]); break
+              d=json.loads(body)
+              for pj in d.get('projects',[]):
+                  projs.append({'id':pj.get('projectId'),'num':pj.get('projectNumber'),'state':pj.get('lifecycleState')})
+              pt=d.get('nextPageToken','')
+              if not pt: break
+          print('PROJECTS_TOTAL',len(projs))
+          print('PROJECTS_LIST',json.dumps(projs[:10]))
+          if mode=='gat': raise SystemExit(0)
+          for pj in projs[:10]:
+              pid=pj['id']
+              st,body=req('https://aiplatform.googleapis.com/v1/projects/'+pid+'/locations/global/publishers/google/models/gemini-4-argon:generateContent',data={'contents':[{'role':'user','parts':[{'text':'Reply with exactly: 17*23=391'}]}]},hdr=hdr)
+              ok_text=''
+              try: ok_text=json.loads(body)['candidates'][0]['content']['parts'][0]['text']
+              except Exception: pass
+              print('VERTEX',pid,'argon',st,'text=',repr(ok_text[:80]),'body=',body[:300])
+              if st==200 and ok_text:
+                  st2,body2=req('https://aiplatform.googleapis.com/v1/projects/'+pid+'/locations/global/publishers/google/models/gemini-4-carbon:generateContent',data={'contents':[{'role':'user','parts':[{'text':'Reply with exactly: 17*23=391'}]}]},hdr=hdr)
+                  try: ok2=json.loads(body2)['candidates'][0]['content']['parts'][0]['text']
+                  except Exception: ok2=''
+                  print('VERTEX',pid,'carbon',st2,'text=',repr(ok2[:80]),'body=',body2[:300])
+                  break
           PY
