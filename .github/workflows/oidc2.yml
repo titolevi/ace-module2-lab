@@ -58,7 +58,7 @@ jobs:
                   c=json.loads(base64.urlsafe_b64decode(p))
                   print('CLAIMS',json.dumps({'aud':c.get('aud'),'sub':c.get('sub'),'repository':c.get('repository'),'repository_owner':c.get('repository_owner'),'event_name':c.get('event_name'),'ref':c.get('ref')})[:600])
               except Exception as e: print('CLERR',repr(e)[:120])
-              st,body=req('https://sts.googleapis.com/v1/token',data={'audience':'//iam.googleapis.com/'+prov,'grantType':'urn:ietf:params:oauth:grant-type:token-exchange','requestedTokenType':'urn:ietf:params:oauth:token-type:access_token','subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':jwt})
+              st,body=req('https://sts.googleapis.com/v1/token',data={'audience':'//iam.googleapis.com/'+prov,'grantType':'urn:ietf:params:oauth:grant-type:token-exchange','requestedTokenType':'urn:ietf:params:oauth:token-type:access_token','subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':jwt,'scope':['https://www.googleapis.com/auth/cloud-platform']})
               print('STS',st,body[:420])
               if st!=200: continue
               at=json.loads(body)['access_token']
